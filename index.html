@@ -27,7 +27,7 @@
   }
   window.addEventListener('error', function(e){ errs.push((e.message||'error') + ' @' + (e.lineno||'?') + ':' + (e.colno||'?')); setTimeout(panel, 400); });
   window.addEventListener('unhandledrejection', function(e){ errs.push('promise: ' + (e.reason && (e.reason.message || e.reason) || '?')); });
-  setTimeout(panel, 9000);
+  setTimeout(panel, 14000);
 })();
 </script>
 <meta name="author" content="محمد حسام عاشور">
@@ -42,13 +42,12 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="مراكز التحفيظ">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Aref+Ruqaa:wght@400;700&family=Cairo:wght@400;600;700;800&family=Tajawal:wght@400;500;700;900&display=swap" rel="stylesheet">
-<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<link rel="stylesheet" href="vendor/fonts.css">
+<script src="vendor/firebase-app-compat.js"></script>
+<script src="vendor/firebase-firestore-compat.js"></script>
+<script src="vendor/firebase-auth-compat.js"></script>
+<script src="vendor/exceljs.min.js"></script>
+<script src="vendor/jspdf.umd.min.js"></script>
 <style>
 :root{
   --cream: #FCFAF3;
@@ -1094,6 +1093,7 @@ function logicalKey(docKey){
 }
 function qdocRef(key){ return firestoreDb.collection('quran_app').doc(dk(key)); }
 
+let serverDownUntil = 0; // when the server last failed to answer a read: skip server reads until then
 const lastLocalWrite = {}; // key -> ms timestamp of the last save made on THIS device
 
 const storageAdapter = {
@@ -1120,6 +1120,14 @@ const storageAdapter = {
         }
       }catch(e){ /* nothing cached yet (or cache unsupported) — fall through */ }
 
+      // We have our own saved copy on this device: open with it right away
+      // (even when the wifi is "connected" but has no real internet). The
+      // background sync (syncFromServer) brings anything newer afterwards.
+      try{
+        const _own = localStorage.getItem(dk(key));
+        if(_own !== null) return { value: _own };
+      }catch(e){}
+
       // A slow-but-real connection (weak wifi, just-installed app on first
       // sync) isn't the same as being offline, and the exams/students
       // documents can be sizeable — give it a more generous timeout, and
@@ -1128,16 +1136,24 @@ const storageAdapter = {
       // zeros right after installing the app icon, but works fine from
       // the browser" — that gap is almost always just a slow first read
       // that gave up too early, not actually missing data.
-      for(let attempt=1; attempt<=2; attempt++){
+      // A device that has been used before (saved session) already holds its
+      // data locally, so a key missing here simply doesn't exist yet. Don't
+      // make the person wait on a dead connection for it: one short try, and
+      // once the server has failed to answer, skip it for the next minute.
+      let _returning = false;
+      try{ _returning = !!localStorage.getItem('last_session_uid'); }catch(e){}
+      if(_returning && Date.now() < serverDownUntil) return null;
+      for(let attempt=1; attempt<=(_returning ? 1 : 2); attempt++){
         try{
-          const doc = await withTimeout(qdocRef(key).get(), 12000);
+          const doc = await withTimeout(qdocRef(key).get(), _returning ? 2500 : 12000);
           if(doc.exists){
             try{ localStorage.setItem(dk(key), doc.data().value); }catch(e){}
             return { value: doc.data().value };
           }
           return null;
         }catch(e){
-          if(attempt===2){
+          if(_returning) serverDownUntil = Date.now() + 60000;
+          if(attempt===2 || _returning){
             console.warn('تعذّر الوصول لـ Firestore (غالباً بسبب انقطاع الإنترنت)، استخدام آخر نسخة محفوظة محلياً', e);
           }
         }
@@ -1297,9 +1313,13 @@ function scopeAccounts(list){
 async function loadPublicCenter(){
   if(!firestoreDb || CENTER_ID === 'main'){ state.publicCenter = null; return; }
   try{
-    const d = await withTimeout(firestoreDb.collection('centers').doc(CENTER_ID).get(), 6000);
+    const d = await withTimeout(firestoreDb.collection('centers').doc(CENTER_ID).get(), 2500);
     state.publicCenter = d.exists ? d.data() : null;
-  }catch(e){ state.publicCenter = null; }
+    try{ localStorage.setItem('pubcenter_' + CENTER_ID, JSON.stringify(state.publicCenter)); }catch(e){}
+  }catch(e){
+    state.publicCenter = null;
+    try{ const c = localStorage.getItem('pubcenter_' + CENTER_ID); if(c) state.publicCenter = JSON.parse(c); }catch(e2){}
+  }
 }
 
 async function loadAppData(){
@@ -1560,6 +1580,17 @@ async function loadAccountsFromFirestore(forceServer){
       snap = await withTimeout(firestoreDb.collection('users').get({ source: 'cache' }), 3000);
       if(snap.empty) throw new Error('empty-cache');
     }catch(e){
+      if(!forceServer){
+        try{
+          const own = localStorage.getItem('cached_accounts');
+          if(own){
+            const all = JSON.parse(own);
+            state.allAccounts = all; state.accounts = scopeAccounts(all); accountsLoadFailed = false;
+            if(navigator.onLine) setTimeout(()=>{ loadAccountsFromFirestore(true).catch(()=>{}); }, 1500);
+            return;
+          }
+        }catch(e2){}
+      }
       snap = await withTimeout(firestoreDb.collection('users').get(forceServer ? { source: 'server' } : undefined), forceServer ? 10000 : 5000);
     }
     const allAcc = snap.docs.map(d => ({ uid: d.id, ...d.data() }));
@@ -4123,7 +4154,10 @@ function mainScreen(){
 /* Shared logout: signs out of Firebase Auth when configured (this also
    clears the persisted session so a reload won't auto-login again),
    otherwise just clears local state (legacy mode). */
+let explicitLogout = false;
 async function doLogout(){
+  explicitLogout = true;
+  try{ localStorage.removeItem('last_session_uid'); }catch(e){}
   if (firebaseAuth){
     try{ await firebaseAuth.signOut(); }catch(e){ console.warn(e); }
     // onAuthStateChanged listener above will clear state and re-render.
@@ -9193,7 +9227,7 @@ if (firebaseAuth){
   // even with zero connectivity afterward" actually work.
   let restoredFromOfflineCache = false;
   function tryRestoreOfflineSession(){
-    if (firstCheckDone || navigator.onLine) return false;
+    if (firstCheckDone) return false;
     try{
       const uid = localStorage.getItem('last_session_uid');
       if(!uid) return false;
@@ -9212,7 +9246,7 @@ if (firebaseAuth){
   }
 
   if (!tryRestoreOfflineSession()){
-    setTimeout(()=>{ finishFirstCheck(); }, 6000);
+    setTimeout(()=>{ finishFirstCheck(); }, 4000);
   }
 
   firebaseAuth.onAuthStateChanged(async (user)=>{
@@ -9258,7 +9292,7 @@ if (firebaseAuth){
         }catch(e2){}
       }
       restoredFromOfflineCache = false;
-    } else if (restoredFromOfflineCache && !navigator.onLine){
+    } else if (restoredFromOfflineCache && !explicitLogout){
       // Firebase is reporting no session, but we're still offline and
       // already showing a session we restored from our own cache above
       // — Firebase's own offline determination right after a cold page
