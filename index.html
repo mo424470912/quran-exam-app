@@ -3654,9 +3654,15 @@ const APP_SIGNATURE_IMG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAggAAAC
 try{ console.info('%c'+APP_CREDIT,'color:#1B4332;font-weight:bold;'); }catch(e){}
 function appCreditHTML(){ return `<div class="app-credit"><img src="${APP_SIGNATURE_IMG}" alt="التوقيع الإلكتروني"><span>©2026</span></div>`; }
 
+/* The "create the first admin account" screen is ONLY for the old local-only
+   mode (no Firebase). With Firebase, admins are created by the system owner /
+   supervisor when a center is added, so a new device must never offer it:
+   it shows login, or registration as a teacher / examiner (pending approval). */
+function isFirstAdminSetup(){ return !firebaseAuth && state.accounts.length === 0 && !accountsLoadFailed; }
+
 function authScreen(){
-  const isRegister = state.authMode === 'register' || (state.accounts.length === 0 && !accountsLoadFailed);
-  const isRecover = state.authMode === 'recover' && state.accounts.length > 0;
+  const isRegister = state.authMode === 'register' || isFirstAdminSetup();
+  const isRecover = state.authMode === 'recover' && (state.accounts.length > 0 || !!firebaseAuth);
   const cs = getCenterSettings();
   return `
   <div class="auth-wrap">
@@ -3783,7 +3789,7 @@ function recoverForm(){
 }
 
 function registerForm(){
-  const forced = state.accounts.length === 0 && !accountsLoadFailed;
+  const forced = isFirstAdminSetup();
   return `
     ${forced ? '<p class="hint" style="margin-bottom:10px;">أنشئ أول حساب مدير لبدء استخدام التطبيق</p>' : ''}
     <div class="field">
@@ -3802,7 +3808,7 @@ function registerForm(){
     <div class="field">
       <label>نوع الحساب</label>
       <select id="reg-role">
-        <option value="examiner">مختبِر (يدير البرنامج)</option>
+        <option value="examiner">مختبِر (يجري الاختبارات)</option>
         <option value="teacher">محفّظ (يحجز اختبارات ويطّلع على نتائج طلابه)</option>
       </select>
     </div>
@@ -3991,7 +3997,7 @@ function attachAuthHandlers(){
     const u = document.getElementById('reg-user').value.trim();
     const email = document.getElementById('reg-email').value.trim();
     const p = document.getElementById('reg-pass').value;
-    const forced = state.accounts.length === 0 && !accountsLoadFailed;
+    const forced = isFirstAdminSetup();
     const role = forced ? 'admin' : (document.getElementById('reg-role').value || 'examiner');
     const teacherLinkEl = document.getElementById('reg-teacher-link');
     const teacherLink = (role==='teacher' && teacherLinkEl) ? teacherLinkEl.value : null;
