@@ -8,8 +8,8 @@ const CACHE_NAME = 'quran-exam-app-v10';
 const CORE = [
   './', './index.html', './manifest.json',
   './logo-192.png', './logo-512.png', './logo-maskable-512.png', './logo-apple-180.png',
-  './vendor/firebase-app-compat.js', './vendor/firebase-firestore-compat.js', './vendor/firebase-auth-compat.js',
-  './vendor/exceljs.min.js', './vendor/jspdf.umd.min.js', './vendor/fonts.css',
+  './firebase-app-compat.js', './firebase-firestore-compat.js', './firebase-auth-compat.js',
+  './exceljs.min.js', './jspdf.umd.min.js', './fonts.css',
 ];
 const FONTS = [
   'tajawal-arabic-400','tajawal-arabic-500','tajawal-arabic-700','tajawal-arabic-900',
@@ -18,7 +18,7 @@ const FONTS = [
   'cairo-latin-400','cairo-latin-600','cairo-latin-700','cairo-latin-800',
   'amiri-arabic-400','amiri-arabic-700','amiri-latin-400','amiri-latin-700',
   'aref-ruqaa-arabic-400','aref-ruqaa-arabic-700','aref-ruqaa-latin-400','aref-ruqaa-latin-700',
-].map((n) => './vendor/fonts/' + n + '-normal.woff2');
+].map((n) => './font-' + n + '-normal.woff2');
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
