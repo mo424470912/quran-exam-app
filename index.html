@@ -4865,6 +4865,7 @@ function historyView(){
   </div>
   <div class="history-toolbar">
     <button class="btn-report" id="btn-monthly-report">${iconReport()} تقرير شهري (PDF)</button>
+    <label style="display:flex;align-items:center;gap:6px;font-size:13px;">يوم النتائج: <input type="date" id="daily-date" value="${dailyDateSel || todayStamp()}" max="${todayStamp()}" style="padding:6px;border:1px solid var(--line,#ccc);border-radius:8px;font-family:inherit;"></label>
     <button class="btn-report" id="btn-daily-png">${iconShare()} نتائج اليوم PNG</button>
     <button class="btn-report" id="btn-daily-pdf">${iconShare()} نتائج اليوم PDF</button>
     <button class="btn-report" id="btn-batch-certs">${iconReport()} شهادات الشهر (PDF)</button>
@@ -5033,6 +5034,11 @@ function attachHistoryHandlers(){
   const reportBtn = document.getElementById('btn-monthly-report');
   if(reportBtn) reportBtn.onclick = ()=> generateMonthlyReport(reportBtn);
 
+  const dailyDateEl = document.getElementById('daily-date');
+  if(dailyDateEl){
+    dailyDateSel = (dailyDateEl.value && dailyDateEl.value !== todayStamp()) ? dailyDateEl.value : '';
+    dailyDateEl.onchange = ()=>{ dailyDateSel = (dailyDateEl.value && dailyDateEl.value !== todayStamp()) ? dailyDateEl.value : ''; };
+  }
   const dailyPngBtn = document.getElementById('btn-daily-png');
   if(dailyPngBtn) dailyPngBtn.onclick = ()=> exportDailyResults(dailyPngBtn);
 
@@ -6106,13 +6112,14 @@ function rrPath(ctx,x,y,w,h,r){
   ctx.beginPath(); ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r); ctx.lineTo(x+w,y+h-r);
   ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h); ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r); ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y); ctx.closePath();
 }
+let dailyDateSel = '';
 const MONTHLY_REPORT_ROWS_PER_PAGE = 18;
 
 async function drawMonthlyReportPages(period, monthStr){
   period = period || 'month';
   await (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve());
   await loadLogoImage();
-  const now = new Date();
+  const now = (period==='day' && dailyDateSel) ? new Date(dailyDateSel+'T12:00:00') : new Date();
   // For a monthly report, monthStr (format 'YYYY-MM') lets the caller pick
   // any month, not just the current one. Falls back to the current month
   // when not given.
@@ -6128,7 +6135,7 @@ async function drawMonthlyReportPages(period, monthStr){
     ? now.toLocaleDateString('ar-EG', {year:'numeric'})
     : new Date(targetYear, targetMonth, 1).toLocaleDateString('ar-EG', {year:'numeric', month:'long'});
   const periodExams = visibleExams().filter(e=>{
-    if(isDay) return e.date.slice(0,10) === todayStamp();
+    if(isDay) return e.date.slice(0,10) === (dailyDateSel || todayStamp());
     const d = new Date(e.date);
     if(period==='year') return d.getFullYear()===now.getFullYear();
     return d.getFullYear()===targetYear && d.getMonth()===targetMonth;
@@ -6517,11 +6524,11 @@ async function exportDailyResults(btnEl){
   try{
     const { canvas, todayExams } = await drawDailyResultsImage();
     if(todayExams.length === 0){
-      showToast('لا توجد اختبارات مسجّلة اليوم بعد');
+      showToast(dailyDateSel ? 'ما في اختبارات مسجّلة بتاريخ ' + dailyDateSel : 'لا توجد اختبارات مسجّلة اليوم بعد');
       return;
     }
     const blob = await new Promise(res => canvas.toBlob(res, 'image/png'));
-    const today = todayStamp();
+    const today = dailyDateSel || todayStamp();
     const fileName = `نتائج-اليوم-${today}.png`;
     const file = new File([blob], fileName, { type:'image/png' });
     const title = 'نتائج اختبارات اليوم';
@@ -6649,7 +6656,7 @@ async function exportDailyResultsPDF(btnEl){
     }
     const { canvas, todayExams } = await drawDailyResultsImage();
     if(todayExams.length === 0){
-      showToast('لا توجد اختبارات مسجّلة اليوم بعد');
+      showToast(dailyDateSel ? 'ما في اختبارات مسجّلة بتاريخ ' + dailyDateSel : 'لا توجد اختبارات مسجّلة اليوم بعد');
       return;
     }
     const imgData = canvas.toDataURL('image/png');
@@ -6657,7 +6664,7 @@ async function exportDailyResultsPDF(btnEl){
     const orientation = canvas.width >= canvas.height ? 'l' : 'p';
     const pdf = new jsPDF({ orientation, unit:'pt', format:[canvas.width, canvas.height] });
     pdf.addImage(imgData, 'PNG', 0, 0, canvas.width, canvas.height);
-    const today = todayStamp();
+    const today = dailyDateSel || todayStamp();
     const fileName = `نتائج-اليوم-${today}.pdf`;
     const blob = pdf.output('blob');
     const file = new File([blob], fileName, { type:'application/pdf' });
