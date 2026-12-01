@@ -1093,6 +1093,72 @@ function logicalKey(docKey){
 }
 function qdocRef(key){ return firestoreDb.collection('quran_app').doc(dk(key)); }
 
+/* ---------- Never lose records when two devices save the same list ----------
+   exams / students / schedule / memorization are each ONE document holding a
+   whole list. Before, whichever device saved last replaced the whole list, so a
+   device that hadn't yet received someone else's records erased them. Now,
+   before a list is written, records that exist on the server but not on this
+   device are added back — unless this device deliberately deleted them. */
+function idListProp(key){
+  switch(key){
+    case STORAGE_EXAMS: return 'exams'; case STORAGE_STUDENTS: return 'students';
+    case STORAGE_SCHEDULE: return 'schedule'; case STORAGE_MEMORIZATION: return 'memorization';
+    default: return null;
+  }
+}
+const knownIds = {};
+function noteIds(key, arr){
+  if(!Array.isArray(arr)) return;
+  knownIds[key] = new Set(arr.map(x=> x && x.id).filter(v=> v !== undefined && v !== null));
+}
+function tombGet(key){ try{ return new Set(JSON.parse(localStorage.getItem('tomb_' + dk(key)) || '[]')); }catch(e){ return new Set(); } }
+function tombSet(key, set){ try{ localStorage.setItem('tomb_' + dk(key), JSON.stringify([...set].slice(-1500))); }catch(e){} }
+function recordDeletions(key, newArr){
+  const prev = knownIds[key];
+  if(!prev || !Array.isArray(newArr)) return;
+  const now = new Set(newArr.map(x=> x && x.id));
+  const tomb = tombGet(key); let ch = false;
+  prev.forEach(id=>{ if(!now.has(id) && !tomb.has(id)){ tomb.add(id); ch = true; } });
+  now.forEach(id=>{ if(tomb.has(id)){ tomb.delete(id); ch = true; } });   // brought back (restore / undo)
+  if(ch) tombSet(key, tomb);
+}
+async function mergeIdList(key, raw){
+  const prop = idListProp(key);
+  let loc; try{ loc = JSON.parse(raw); }catch(e){ return raw; }
+  if(!prop || !Array.isArray(loc)) return raw;
+  const doc = await withTimeout(qdocRef(key).get({ source:'server' }), 7000);   // throws if unreachable -> stays pending
+  if(!doc.exists) return raw;
+  let srv; try{ srv = JSON.parse(doc.data().value); }catch(e){ return raw; }
+  if(!Array.isArray(srv)) return raw;
+  const have = new Set(loc.map(x=> x && x.id));
+  const tomb = tombGet(key);
+  const extra = srv.filter(x=> x && x.id !== undefined && x.id !== null && !have.has(x.id) && !tomb.has(x.id));
+  if(!extra.length) return raw;
+  const merged = loc.concat(extra);
+  const out = JSON.stringify(merged);
+  state[prop] = merged;
+  try{ localStorage.setItem(dk(key), out); }catch(e){}
+  noteIds(key, merged);
+  try{ rerenderWhenSafe(); }catch(e){}
+  return out;
+}
+const pushChain = {};
+function pushKey(key){
+  pushChain[key] = (pushChain[key] || Promise.resolve()).then(()=> doPush(key)).catch(e=>{
+    console.warn('لسا ما انرفعت البيانات لهذا المفتاح، رح يعاد المحاولة لاحقاً', key, e);
+  });
+  return pushChain[key];
+}
+async function doPush(key){
+  if(!firestoreDb) return;
+  const raw = localStorage.getItem(dk(key));
+  if(raw === null){ clearPendingSync(dk(key)); return; }
+  const out = await mergeIdList(key, raw);
+  await withTimeout(qdocRef(key).set({ value: out }), 8000);
+  if(localStorage.getItem(dk(key)) === out) clearPendingSync(dk(key));
+  try{ noteIds(key, JSON.parse(out)); }catch(e){}
+}
+
 let serverDownUntil = 0; // when the server last failed to answer a read: skip server reads until then
 const lastLocalWrite = {}; // key -> ms timestamp of the last save made on THIS device
 
@@ -1170,6 +1236,13 @@ const storageAdapter = {
     if(state.superViewing){ showToast('وضع الاطلاع فقط — التعديل غير متاح'); return { ok:false }; }
     // Always keep an immediate local backup, regardless of connectivity.
     try{ localStorage.setItem(dk(key), value); }catch(e){}
+    if (firestoreDb && idListProp(key)) {
+      try{ recordDeletions(key, JSON.parse(value)); }catch(e){}
+      markPendingSync(dk(key));
+      lastLocalWrite[key] = Date.now();
+      pushKey(key);
+      return { ok: true };
+    }
     if (firestoreDb) {
       // Mark this key as "not yet confirmed synced" BEFORE attempting the
       // write. We don't rely solely on Firestore's own offline queue to
@@ -1231,7 +1304,9 @@ async function flushPendingSync(){
     try{
       const raw = localStorage.getItem(key);
       if(raw === null){ clearPendingSync(key); return false; } // nothing local to send
-      const outRaw = await mergeBeforeFlush(logicalKey(key), raw);
+      const lk0 = logicalKey(key);
+      if(lk0 && idListProp(lk0)){ await pushKey(lk0); return !getPendingSyncKeys().includes(key); }
+      const outRaw = await mergeBeforeFlush(lk0, raw);
       await withTimeout(firestoreDb.collection('quran_app').doc(key).set({ value: outRaw }), 8000);
       clearPendingSync(key);
       return true;
@@ -1380,6 +1455,7 @@ async function loadAppData(){
   try{ state.schedule = sc ? JSON.parse(sc.value) : []; }catch(e){ state.schedule = []; }
   try{ state.notifications = nt ? JSON.parse(nt.value) : []; }catch(e){ state.notifications = []; }
   try{ state.memorization = mz ? JSON.parse(mz.value) : []; }catch(e){ state.memorization = []; }
+  [[STORAGE_EXAMS,'exams'],[STORAGE_STUDENTS,'students'],[STORAGE_SCHEDULE,'schedule'],[STORAGE_MEMORIZATION,'memorization']].forEach(([k,pr])=> noteIds(k, state[pr]));
   // Students who tested / were logged by a teacher but have no explicit teacher
   // yet get that teacher written on their file (the one used most), so the
   // student file, memorization, attendance and halaqa counts all agree.
@@ -1488,6 +1564,7 @@ async function syncFromServer(manual){
       if(prop==='centerSettings'){ if(!parsed || typeof parsed!=='object') return; }
       else if(!Array.isArray(parsed)) return;
       state[prop] = parsed;
+      if(idListProp(key)) noteIds(key, parsed);
       try{ localStorage.setItem(dk(key), val); }catch(e){}
       changed = true;
     }));
@@ -3389,6 +3466,49 @@ function maybeAutoBackup(){
 function listBackups(){
   try{ return Object.keys(localStorage).filter(k=>k.startsWith('auto_backup_')).sort().reverse(); }
   catch(e){ return []; }
+}
+/* Merge (never replace): bring back any exam / student / session / appointment
+   found in this device's saved backups that is missing from the current data. */
+function scanBackupsForMissing(){
+  const props = ['exams','students','schedule','memorization'];
+  const keys = Object.keys(localStorage).filter(k=> k.startsWith('auto_backup_') || k.startsWith('manual_backup_')).sort().reverse();
+  const found = { exams:[], students:[], schedule:[], memorization:[] };
+  const seen = { exams:new Set(state.exams.map(x=>x.id)), students:new Set(state.students.map(x=>x.id)), schedule:new Set(state.schedule.map(x=>x.id)), memorization:new Set(state.memorization.map(x=>x.id)) };
+  keys.forEach(k=>{
+    let d; try{ d = JSON.parse(localStorage.getItem(k)); }catch(e){ return; }
+    if(!d) return;
+    props.forEach(pr=>{
+      (Array.isArray(d[pr]) ? d[pr] : []).forEach(it=>{
+        if(it && it.id !== undefined && !seen[pr].has(it.id)){ seen[pr].add(it.id); found[pr].push(it); }
+      });
+    });
+  });
+  return { found, backups: keys.length };
+}
+async function recoverMissingFromBackups(){
+  const { found, backups } = scanBackupsForMissing();
+  const n = found.exams.length + found.students.length + found.schedule.length + found.memorization.length;
+  if(!backups){ showToast('ما في نسخ احتياطية محفوظة على هذا الجهاز'); return; }
+  if(!n){ showToast('ما لقيت شي ناقص — كل اللي بالنسخ الاحتياطية موجود'); return; }
+  const dates = found.exams.map(e=> String(e.date||'').slice(0,10)).filter(Boolean).sort();
+  const msg = 'لقيت بالنسخ الاحتياطية على هذا الجهاز بيانات ناقصة:\n'
+    + '- ' + found.exams.length + ' اختبار' + (dates.length ? ' (من ' + dates[0] + ' إلى ' + dates[dates.length-1] + ')' : '') + '\n'
+    + '- ' + found.students.length + ' طالب\n- ' + found.memorization.length + ' جلسة تحفيظ\n- ' + found.schedule.length + ' موعد\n\n'
+    + 'رح تنضاف للبيانات الحالية بدون ما يتحذف أي شي. متابعة؟';
+  if(!confirm(msg)) return;
+  createManualBackup('قبل استرجاع المفقود ' + todayStamp());
+  const list = { exams: STORAGE_EXAMS, students: STORAGE_STUDENTS, schedule: STORAGE_SCHEDULE, memorization: STORAGE_MEMORIZATION };
+  for(const pr of Object.keys(list)){
+    if(!found[pr].length) continue;
+    state[pr] = state[pr].concat(found[pr]);
+    const tomb = tombGet(list[pr]); found[pr].forEach(it=> tomb.delete(it.id)); tombSet(list[pr], tomb);
+  }
+  if(found.exams.length) await saveExams();
+  if(found.students.length) await saveStudents();
+  if(found.schedule.length) await saveSchedule();
+  if(found.memorization.length) await saveMemorization();
+  showToast('تم استرجاع ' + n + ' سجل ✅');
+  render();
 }
 async function restoreBackup(key){
   try{
@@ -8567,6 +8687,7 @@ function settingsView(){
 
   <details class="settings-block settings-acc" data-acc="autobackup" ${settingsAccOpen.autobackup?'open':''}>
     <summary><h3>نسخ احتياطية تلقائية (على هذا الجهاز)</h3><span class="acc-meta">${backups.length}</span></summary>
+    <button class="btn btn-ghost" id="btn-recover-missing" style="margin-bottom:8px;">البحث عن بيانات مفقودة واسترجاعها (بدون حذف شي)</button>
     ${backups.length===0
       ? `<p style="font-size:12px; color:var(--ink-soft);">رح تنعمل أول نسخة احتياطية تلقائياً أول ما تحفظ أي بيانات اليوم.</p>`
       : backups.map(k=>{
@@ -8878,6 +8999,9 @@ function attachSettingsHandlers(){
       }
     };
   }
+
+  const recoverBtn = document.getElementById('btn-recover-missing');
+  if(recoverBtn) recoverBtn.onclick = ()=> recoverMissingFromBackups();
 
   document.querySelectorAll('.restore-backup').forEach(b=>{
     b.onclick = ()=>{
